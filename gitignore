@@ -1,0 +1,19 @@
+# Julia
+*.jl.cov
+*.jl.*.cov
+*.jl.mem
+/deps/deps.jl
+
+# Julia environments
+.julia/
+
+# Build artifacts
+/build/
+
+# Generated outputs (optional — remove these lines if you want to track results)
+results/*.csv
+images/*.png
+
+# OS
+.DS_Store
+Thumbs.db

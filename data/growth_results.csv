@@ -1,0 +1,5 @@
+condition,glucose_lb,glutamine_lb,objective
+high_glc_low_gln,-10.0,-1.0,753.3364248443653
+low_glc_high_gln,-1.0,-10.0,753.3364248443653
+high_glc_high_gln,-10.0,-10.0,753.3364248443653
+no_glc_no_gln,0.0,0.0,753.3364248443653

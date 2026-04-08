@@ -1,0 +1,2 @@
+indegree_mean,indegree_max,outdegree_mean,outdegree_max,betweenness_mean,betweenness_max,closeness_mean,closeness_max,nodes,edges
+2.7866666666666666,60,2.7866666666666666,44,0.007923339739483237,0.47640428095847215,0.15193251670372726,0.2927715996578272,225,627
