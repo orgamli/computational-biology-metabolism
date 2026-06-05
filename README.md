@@ -15,16 +15,18 @@ A computational study of glucose and glutamine within the Recon3D genome-scale h
 This project investigates the structural and functional roles of glucose and glutamine in human cellular metabolism using two complementary computational approaches:
 
 - **Network Analysis** — the Recon3D metabolic network is modeled as a directed bipartite graph (metabolites and reactions as nodes), and centrality metrics are used to characterize the topological importance of glucose and glutamine.
-- **Flux Balance Analysis (FBA)** — constraint-based optimization is used to simulate biomass production under four nutrient availability conditions: glucose only, glutamine only, both, and neither.
+- **Flux Balance Analysis (FBA)** — constraint-based optimization simulates biomass production under four nutrient availability conditions: glucose only, glutamine only, both, and neither.
 
 ---
 
 ## Repository Structure
 
 ```
+├── main.jl                        # Pipeline entry point — run this to execute both stages
 ├── src/
-│   ├── flux_balance_analysis.jl   # FBA simulations under different nutrient conditions
-│   └── network_analysis.jl        # Graph construction, centrality, and visualization
+│   ├── utils.jl                   # Shared model loading and path constants
+│   ├── network_analysis.jl        # module NetworkAnalysis — graph construction, centrality, visualization
+│   └── flux_balance_analysis.jl   # module FluxBalanceAnalysis — FBA simulations
 ├── data/
 │   └── Recon3D.xml                # Genome-scale human metabolic model (SBML format)
 ├── results/                       # CSV outputs from centrality and FBA analyses
@@ -35,6 +37,100 @@ This project investigates the structural and functional roles of glucose and glu
 ├── Project.toml                   # Julia package dependencies
 ├── Manifest.toml                  # Exact dependency versions
 └── README.md
+```
+
+---
+
+## Installation
+
+### Prerequisites
+
+1. Install [Julia](https://julialang.org/downloads/) (1.9 or later)
+2. Clone this repository:
+   ```bash
+   git clone https://github.com/your-username/your-repo-name.git
+   cd your-repo-name
+   ```
+3. Install dependencies by launching Julia in the project directory and running:
+   ```julia
+   using Pkg
+   Pkg.activate(".")
+   Pkg.instantiate()
+   ```
+
+> **Note:** The `data/Recon3D.xml` SBML model must be present before running either script. Download it from the [BiGG Models database](http://bigg.ucsd.edu/models/Recon3D) and place it in the `data/` directory.
+
+---
+
+## How to Run
+
+Run the full pipeline from the project root directory:
+
+```bash
+julia --project main.jl
+```
+
+This runs both stages in order:
+1. **Network analysis** — graph construction, centrality metrics, visualizations
+2. **Flux balance analysis** — biomass simulation under four nutrient conditions
+
+Network results are passed into the FBA stage, which prints structural context (glucose vs glutamine degree and subgraph density) alongside the flux results.
+
+You can also run each module independently from the Julia REPL:
+
+```julia
+using Pkg
+Pkg.activate(".")
+
+include("src/utils.jl")
+include("src/network_analysis.jl")
+include("src/flux_balance_analysis.jl")
+
+model = load_metabolic_model(MODEL_PATH)
+na_results  = NetworkAnalysis.run(model)       # stage 1
+fba_results = FluxBalanceAnalysis.run(model, na_results)  # stage 2
+```
+
+### Expected Output
+
+**Network analysis** writes to `results/` and `images/`:
+```
+results/top_20_metabolites_degree.csv
+results/top_20_metabolites_betweenness.csv
+results/glucose_glutamine_analysis.csv
+results/metabolite_centrality.csv
+results/glucose_subgraph_centrality.csv
+results/glutamine_subgraph_centrality.csv
+results/metabolites_disconnected_from_giant.csv
+images/degree_distribution.png
+images/network_with_glucose_glutamine.png
+images/network_without_glucose_glutamine.png
+images/glucose_directed_subgraph_depth2.png
+images/glutamine_directed_subgraph_depth2.png
+images/glucose_glutamine_directed_subgraph_depth2.png
+images/network_metrics_comparison.png
+```
+
+**FBA** prints a condition-by-condition summary and writes:
+```
+results/growth_results.csv
+```
+
+Example console output from FBA:
+```
+=== STRICT BIOMASS FBA — Four Nutrient Conditions ===
+
+── NONE ──
+  Biomass:                 368.01
+  GLC exchange flux:       0.0
+  GLN exchange flux:       0.0
+  Active uptake exchanges: 6
+
+── GLC+GLN ──
+  Biomass:                 368.01
+  GLC exchange flux:       -10.0
+  GLN exchange flux:       -10.0
+  Active uptake exchanges: 8
 ```
 
 ---
@@ -50,8 +146,8 @@ This project investigates the structural and functional roles of glucose and glu
 - **Glutamine's local subgraph** (225 nodes, 627 edges) is significantly denser than glucose's (104 nodes, 168 edges), reflecting its dual role as a carbon and nitrogen donor
 
 ### Flux Balance Analysis
-- Biomass production remained constant (368.01) across all four nutrient conditions, revealing the model's high internal redundancy
-- Glucose and glutamine are actively consumed when available, confirming they are preferred fuels — but the model can sustain growth without them by rerouting through alternative internal pathways
+- Biomass production remains constant (~368) across all four nutrient conditions, revealing the model's high internal redundancy
+- Glucose and glutamine are actively consumed when available, confirming they are preferred fuels — but the model sustains growth without them by rerouting through alternative internal pathways
 - Growth is not controlled by a single metabolic switch; it emerges from the robustness of the network as a whole
 
 ---
@@ -64,52 +160,18 @@ FBA is a steady-state method — it captures metabolic potential at a single mom
 
 ## Tech Stack
 
-- **Julia**
-- **COBREXA** — constraint-based metabolic modeling
-- **JuMP + GLPK** — linear programming / FBA optimization
-- **Graphs.jl + GraphPlot** — network construction and visualization
-- **AbstractFBCModels / SBMLFBCModels** — SBML model parsing
-- **DataFrames + CSV** — results export
-- **Plots + StatsPlots + Cairo** — plotting
-
----
-
-## How to Run
-
-### Prerequisites
-
-1. Install [Julia](https://julialang.org/downloads/) (1.9 or later recommended)
-2. Clone this repository:
-   ```bash
-   git clone https://github.com/your-username/your-repo-name.git
-   cd your-repo-name
-   ```
-
-3. Install dependencies:
-   ```julia
-   using Pkg
-   Pkg.instantiate()
-   ```
-
-### Running the Scripts
-
-Make sure the `data/Recon3D.xml` file is present, then run:
-
-```julia
-include("src/network_analysis.jl")
-include("src/flux_balance_analysis.jl")
-```
-
-Results (CSV files) will be saved to the `results/` directory, and plots will be saved as PNG files in the `images/` directory.
+| Library | Purpose |
+|---|---|
+| **Julia** | Primary language |
+| **COBREXA** | Constraint-based metabolic modeling and FBA |
+| **JuMP + GLPK** | Linear programming solver |
+| **Graphs.jl + GraphPlot** | Network construction and visualization |
+| **AbstractFBCModels / SBMLFBCModels** | SBML model parsing |
+| **DataFrames + CSV** | Results export |
+| **Plots + StatsPlots + Cairo** | Plotting and image rendering |
 
 ---
 
 ## Data Source
 
 The **Recon3D** model is a comprehensive genome-scale reconstruction of human metabolism, available from the [BiGG Models database](http://bigg.ucsd.edu/models/Recon3D).
-
----
-
-## Report
-
-A full written report covering the methodology, results, and conclusions is available in [`docs/project-report.docx`](./docs/project-report.docx).

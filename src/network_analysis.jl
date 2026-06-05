@@ -1,4 +1,8 @@
-# Network Analysis of Recon3D
+module NetworkAnalysis
+
+# Constructs a directed bipartite graph from the Recon3D genome-scale model,
+# computes centrality metrics, and produces visualizations that characterize
+# the topological roles of glucose and glutamine within the human metabolic network.
 
 using COBREXA
 using SBMLFBCModels
@@ -15,536 +19,509 @@ using GraphPlot
 using Compose
 using Colors
 
-# 1) Load SBML model
-sbml = load_model("data/Recon3D.xml")
+export run, NetworkResults
 
-# 2) Convert to CanonicalModel (structural representation)
-model = convert(CanonicalModel.Model, sbml)
+# ── Configuration ─────────────────────────────────────────────────────────────
 
-println("Reactions: ", length(model.reactions))
-println("Metabolites: ", length(model.metabolites))
+const RESULTS_DIR    = "results"
+const IMAGES_DIR     = "images"
+const SUBGRAPH_DEPTH = 2
+const TOP_N          = 20
 
-# Build bipartite metabolic graph
+const GLUCOSE_IDS   = Set(["M_glc__D_c", "M_glc__D_e"])
+const GLUTAMINE_IDS = Set(["M_gln__L_c", "M_gln__L_e"])
+const TARGET_IDS    = union(GLUCOSE_IDS, GLUTAMINE_IDS)
 
-# Node list: metabolites + reactions
-met_ids = collect(keys(model.metabolites))
-rxn_ids = collect(keys(model.reactions))
+# ── Result Type ───────────────────────────────────────────────────────────────
 
-node_ids = vcat(met_ids, rxn_ids)
-node_index = Dict(id => i for (i, id) in enumerate(node_ids))
+"""
+Holds the outputs of the network analysis stage, passed to downstream modules.
+"""
+struct NetworkResults
+    centrality_df            :: DataFrame   # all metabolites with degree + betweenness
+    disconnected_metabolites :: Vector{String}  # metabolites losing giant-component membership
+    glc_subgraph_stats       :: DataFrame   # one-row summary for glucose neighborhood
+    gln_subgraph_stats       :: DataFrame   # one-row summary for glutamine neighborhood
+end
 
-# Directed graph
-g = DiGraph(length(node_ids))
+# ── Graph Construction ────────────────────────────────────────────────────────
 
-# Add edges based on stoichiometry
-for (rid, rxn) in model.reactions
-    r_idx = node_index[rid]
-    for (mid, coeff) in rxn.stoichiometry
-        m_idx = node_index[mid]
-        if coeff < 0
-            add_edge!(g, m_idx, r_idx)  # substrate → reaction
-        elseif coeff > 0
-            add_edge!(g, r_idx, m_idx)  # reaction → product
+"""
+Build a directed bipartite graph from a CanonicalModel.
+
+Nodes are all metabolites and reactions. Edges encode stoichiometry:
+  - substrate → reaction  (negative stoichiometric coefficient)
+  - reaction  → product   (positive stoichiometric coefficient)
+
+Returns (graph, node_ids, node_index).
+"""
+function build_bipartite_graph(model::CanonicalModel.Model)
+    met_ids    = collect(keys(model.metabolites))
+    rxn_ids    = collect(keys(model.reactions))
+    node_ids   = vcat(met_ids, rxn_ids)
+    node_index = Dict(id => i for (i, id) in enumerate(node_ids))
+
+    g = DiGraph(length(node_ids))
+
+    for (rid, rxn) in model.reactions
+        r_idx = node_index[rid]
+        for (mid, coeff) in rxn.stoichiometry
+            m_idx = node_index[mid]
+            if coeff < 0
+                add_edge!(g, m_idx, r_idx)   # substrate → reaction
+            elseif coeff > 0
+                add_edge!(g, r_idx, m_idx)   # reaction → product
+            end
+        end
+    end
+
+    println("Graph built: ", nv(g), " nodes, ", ne(g), " edges")
+    return g, node_ids, node_index
+end
+
+# ── Centrality Analysis ───────────────────────────────────────────────────────
+
+"""
+Compute degree and betweenness centrality for all metabolite nodes.
+Returns a DataFrame sorted by betweenness descending.
+"""
+function compute_centrality_metrics(
+    g::DiGraph,
+    met_ids::Vector{String},
+    node_index::Dict{String, Int}
+)::DataFrame
+    deg = degree(g)
+    println("Computing betweenness centrality (may take several minutes)…")
+    bc = betweenness_centrality(g)
+
+    df = DataFrame(
+        metabolite  = met_ids,
+        node_index  = [node_index[m] for m in met_ids],
+        degree      = [deg[node_index[m]] for m in met_ids],
+        betweenness = [bc[node_index[m]]  for m in met_ids],
+    )
+    sort!(df, :betweenness, rev=true)
+    return df
+end
+
+"""
+Print degree and betweenness centrality for a set of target metabolite IDs.
+"""
+function report_target_centrality(df::DataFrame, target_ids)
+    println("\nCentrality of target metabolites:")
+    for m in target_ids
+        rows = df[df.metabolite .== m, :]
+        if isempty(rows)
+            println("  ", m, " — not found")
+        else
+            rank = findfirst(df.metabolite .== m)
+            println("  ", m,
+                    " | degree = ",      rows.degree[1],
+                    " | betweenness = ", round(rows.betweenness[1], digits=6),
+                    " | rank = ",        rank)
         end
     end
 end
 
-println("Graph built.")
-println("Nodes: ", nv(g))
-println("Edges: ", ne(g))
+# ── Subgraph Extraction ───────────────────────────────────────────────────────
 
+"""
+Collect all node indices within `depth` hops of any seed node using BFS.
+Traverses both in- and out-neighbors to capture the full neighborhood.
+"""
+function collect_neighborhood(
+    g::DiGraph,
+    seed_indices::Vector{Int},
+    depth::Int
+)::Vector{Int}
+    visited  = Set(seed_indices)
+    frontier = seed_indices
 
-# Degree centrality
+    for _ in 1:depth
+        next = Int[]
+        for v in frontier
+            for n in Iterators.flatten((inneighbors(g, v), outneighbors(g, v)))
+                if n ∉ visited
+                    push!(visited, n)
+                    push!(next, n)
+                end
+            end
+        end
+        frontier = next
+    end
 
-# Degree of each node
-deg = degree(g)
+    return collect(visited)
+end
 
-# Build a DataFrame for metabolites only
-
-met_df = DataFrame(
-    metabolite = met_ids,
-    node_index = [node_index[m] for m in met_ids],
-    degree = [deg[node_index[m]] for m in met_ids]
+"""
+Build a depth-bounded directed subgraph around a set of target metabolite IDs.
+Returns (subgraph, subgraph_node_indices).
+"""
+function extract_metabolite_subgraph(
+    g::DiGraph,
+    node_ids::Vector{String},
+    node_index::Dict{String, Int},
+    target_metabolite_ids::Set{String},
+    depth::Int
 )
-
-# Sort by degree
-sort!(met_df, :degree, rev = true)
-
-println("Top 20 metabolites by degree:")
-first(met_df, 20)
-top_20_degree = first(sort(met_df, :degree, rev=true), 20)
-CSV.write("results/top_20_metabolites_degree.csv", top_20_degree)
-
-
-# Focus on glucose and glutamine
-targets = [
-    "M_glc__D_c",
-    "M_glc__D_e",
-    "M_gln__L_c",
-    "M_gln__L_e"
-]
-
-println("Glucose / Glutamine centrality:")
-
-for m in targets
-    if m in met_df.metabolite
-        row = met_df[met_df.metabolite .== m, :]
-        println(m, " | degree = ", row.degree[1],
-                " | rank = ", findfirst(met_df.metabolite .== m))
-    else
-        println(m, " not found in metabolites")
-    end
+    seed_indices = [node_index[m] for m in target_metabolite_ids if haskey(node_index, m)]
+    neighborhood = collect_neighborhood(g, seed_indices, depth)
+    return induced_subgraph(g, neighborhood)
 end
 
+# ── Centrality Summary ────────────────────────────────────────────────────────
 
-# Betweenness centrality
-
-println("Computing betweenness centrality")
-
-bc = betweenness_centrality(g)
-
-met_df.betweenness = [bc[node_index[m]] for m in met_ids]
-
-sort!(met_df, :betweenness, rev = true)
-# Top 20 metabolites by betweenness
-println("Top 20 metabolites by betweenness:")
-first(met_df, 20)
-
-top_20_betweenness = first(sort(met_df, :betweenness, rev=true), 20)
-CSV.write("results/top_20_metabolites_betweenness.csv", top_20_betweenness)
-
-# Glucose / Glutamine betweenness
-println("Glucose / Glutamine betweenness:")
-
-for m in targets
-    if m in met_df.metabolite
-        row = met_df[met_df.metabolite .== m, :]
-        println(m,
-            " | betweenness = ", row.betweenness[1],
-            " | rank = ", findfirst(met_df.metabolite .== m))
-    end
-end
-
-targets_df = met_df[in.(met_df.metabolite, Ref(targets)), :]
-
-targets_df.rank = [findfirst(met_df.metabolite .== m) for m in targets_df.metabolite]
-
-
-gln_betweenness = targets_df[targets_df.metabolite .== "M_gln__L_c", :betweenness][1]
-glc_betweenness = targets_df[targets_df.metabolite .== "M_glc__D_c", :betweenness][1]
-ratio = gln_betweenness / glc_betweenness
-
-println("\n" * "="^30)
-println("Glutamine is ", round(ratio, digits=5), " times more 'central' than Glucose.")
-CSV.write("results/glucose_glutamine_analysis.csv", targets_df) # Metrics of glucose and glutamine
-CSV.write("results/metabolite_centrality.csv", met_df)
-println("Centrality table saved to metabolite_centrality.csv")
-
-# Degree histogram
-p = histogram(
-    met_df.degree,
-    bins = 100,
-    yscale = :log10,
-    label = "Metabolites",
-    
-    # Colors and fonts
-    fillcolor = :skyblue,
-    fillalpha = 0.6,
-    linecolor = :white,
-    linewidth = 0.5,
-    
-    # Titles
-    title = "Metabolic Network Degree Distribution",
-    xlabel = "Degree (Number of Connections)",
-    ylabel = "Count (Log Scale)",
-    
-    # General view
-    grid = :y,
-    framestyle = :box,
-    size = (800, 500),
-)
-
-# Average line (red)
-avg_deg = sum(met_df.degree) / length(met_df.degree)
-vline!([avg_deg], line=(:red, :dash, 2), label="Average Degree")
-
-avg_degree = mean(met_df.degree)
-
-println("The average degree (red line value) is: ", avg_degree)
-display(p)
-savefig("improved_degree_distribution.png")
-
-# Graph visualization
-
-# Convert directed metabolic graph to undirected - visually more asthetic
-gU = Graph(g)
-
-glucose_ids = Set(["M_glc__D_c", "M_glc__D_e"])
-glutamine_ids = Set(["M_gln__L_c", "M_gln__L_e"])
-target_ids = union(glucose_ids, glutamine_ids)
-node_colors_A = Vector{Colorant}(undef, nv(gU))
-
-# Coloring glucose and glutamine nodes
-for v in 1:nv(gU)
-    if node_ids[v] in target_ids
-        node_colors_A[v] = colorant"orange"
-    else
-        node_colors_A[v] = colorant"lightgray"
-    end
-end
-
-# GRAPH A: Full network with glucose & glutamine highlighted
-pA = gplot(
-    gU,
-    nodefillc = node_colors_A,
-    nodelabel = nothing,
-    nodesize = 3,
-    edgelinewidth = 0.5,
-    edgestrokec = colorant"gray70",
-)
-
-draw(PNG("network_with_glucose_glutamine.png", 1400px, 1400px), pA)
-println("Saved network_with_glucose_glutamine.png")
-
-# Removing glucose and glutamine nodes
-remove_nodes = [
-    v for v in 1:nv(gU)
-    if node_ids[v] in target_ids
-]
-
-keep_nodes = setdiff(1:nv(gU), remove_nodes)
-gU_no, gU_no_nodes = induced_subgraph(gU, keep_nodes)
-
-# GRAPH B: Full network without glucose & glutamine
-pB = gplot(
-    gU_no,
-    nodefillc = colorant"lightgray",
-    nodelabel = nothing,
-    nodesize = 3,
-    edgelinewidth = 0.5,
-    edgestrokec = colorant"gray70",
-)
-
-draw(PNG("network_without_glucose_glutamine.png", 1400px, 1400px), pB)
-println("Saved network_without_glucose_glutamine.png")
-
-# Calculating connected components
-cc_with    = connected_components(gU)
-cc_without = connected_components(gU_no)
-
-println("With glucose & glutamine:")
-println("  Number of components: ", length(cc_with))
-println("  Largest component size: ", maximum(length.(cc_with)))
-println()
-println("Without glucose & glutamine:")
-println("  Number of components: ", length(cc_without))
-println("  Largest component size: ", maximum(length.(cc_without)))
-
-
-# Compute connected components (without glucose/glutamine)
-ccs = connected_components(gU_no)
-
-# Find index of the giant component
-giant_idx = argmax(length.(ccs))
-giant_nodes_sub = ccs[giant_idx]
-
-# Map subgraph indices back to original graph indices
-giant_nodes_orig = gU_no_nodes[giant_nodes_sub]
-giant_set = Set(giant_nodes_orig)
-
-# Nodes removed from the giant component
-dropped_nodes = setdiff(keep_nodes, giant_set)
-
-# Keep only metabolites (exclude reactions)
-dropped_metabolites = [
-    node_ids[v] for v in dropped_nodes
-    if startswith(node_ids[v], "M_")
-]
-
-# Summary
-println("Total dropped metabolites: ", length(dropped_metabolites))
-
-# Preview first few
-println("Example metabolites:")
-println(dropped_metabolites[1:min(end, 20)])
-
-# Save to CSV
-CSV.write(    "results/metabolites_disconnected_from_giant.csv",
-    DataFrame(metabolite = dropped_metabolites))
-
-# Subgraph visualization around glucose and glutamine
-
-glucose_ids = Set(["M_glc__D_c", "M_glc__D_e"])
-glutamine_ids = Set(["M_gln__L_c", "M_gln__L_e"])
-
-# Glucose subgraph
-
-glucose_nodes = [
-    v for v in 1:nv(g)
-    if node_ids[v] in glucose_ids
-]
-println("Glucose nodes: ", glucose_nodes)
-
-# Collecting 1st degree neighbors
-sub_nodes_glc = Set(glucose_nodes)
-
-for v in glucose_nodes
-    for n in outneighbors(g, v)
-        push!(sub_nodes_glc, n)
-    end
-    for n in inneighbors(g, v)
-        push!(sub_nodes_glc, n)
-    end
-end
-
-# Collecting 2nd degree neighbors
-level1 = collect(sub_nodes_glc)
-
-for v in level1
-    for n in outneighbors(g, v)
-        push!(sub_nodes_glc, n)
-    end
-    for n in inneighbors(g, v)
-        push!(sub_nodes_glc, n)
-    end
-end
-
-sub_nodes_glc = collect(sub_nodes_glc)
-g_glc_dir, g_glc_nodes = induced_subgraph(g, sub_nodes_glc)
-# Graph size (edges) and order (nodes)
-println("Glucose subgraph nodes: ", nv(g_glc_dir))
-println("Glucose subgraph edges: ", ne(g_glc_dir))
-
-# Glucose node Coloring
-node_colors_glc = Vector{Colorant}(undef, nv(g_glc_dir))
-
-for (i, v) in enumerate(g_glc_nodes)
-    if node_ids[v] in glucose_ids
-        node_colors_glc[i] = colorant"red"
-    else
-        node_colors_glc[i] = colorant"lightgray"
-    end
-end
-
-p_glc_dir = gplot(
-    g_glc_dir,
-    nodefillc = node_colors_glc,
-    nodelabel = nothing,
-    nodesize = 5,
-    edgelinewidth = 1.0,
-    edgestrokec = colorant"gray60",
-    arrowlengthfrac = 0.04,
-    layout = spring_layout
-)
-
-draw(PNG("glucose_directed_subgraph_depth2.png", 1200px, 1200px), p_glc_dir)
-println("Saved glucose_directed_subgraph_depth2.png")
-
-# Glutamine subgraph
-
-glutamine_nodes = [
-    v for v in 1:nv(g)
-    if node_ids[v] in glutamine_ids
-]
-println("Glutamine nodes: ", glutamine_nodes)
-
-# 1st degree neighbors
-sub_nodes_gln = Set(glutamine_nodes)
-
-for v in glutamine_nodes
-    for n in outneighbors(g, v)
-        push!(sub_nodes_gln, n)
-    end
-    for n in inneighbors(g, v)
-        push!(sub_nodes_gln, n)
-    end
-end
-
-# 2nd degree neighbors
-level1 = collect(sub_nodes_gln)
-
-for v in level1
-    for n in outneighbors(g, v)
-        push!(sub_nodes_gln, n)
-    end
-    for n in inneighbors(g, v)
-        push!(sub_nodes_gln, n)
-    end
-end
-
-sub_nodes_gln = collect(sub_nodes_gln)
-g_gln_dir, g_gln_nodes = induced_subgraph(g, sub_nodes_gln)
-# Graph size and order
-println("Directed subgraph nodes: ", nv(g_gln_dir))
-println("Directed subgraph edges: ", ne(g_gln_dir))
-
-# Glucose node Coloring
-node_colors_gln = Vector{Colorant}(undef, nv(g_gln_dir))
-
-for (i, v) in enumerate(g_gln_nodes)
-    if node_ids[v] in glutamine_ids
-        node_colors_gln[i] = colorant"blue"     # glutamine
-    else
-        node_colors_gln[i] = colorant"lightgray"
-    end
-end
-
-p_gln_dir = gplot(
-    g_gln_dir,
-    nodefillc = node_colors_gln,
-    nodelabel = nothing,
-    nodesize = 5,
-    edgelinewidth = 1.0,
-    edgestrokec = colorant"gray60",
-    arrowlengthfrac = 0.04,   # directed edges
-    layout = spring_layout
-)
-
-draw(PNG("glutamine_directed_subgraph_depth2.png", 1200px, 1200px), p_gln_dir)
-println("Saved glutamine_directed_subgraph_depth2.png")
-
-# Comparison between metrics of Glutamine and Glucose subgraphs
-function centrality_summary(g::SimpleDiGraph)
+"""
+Compute a one-row summary DataFrame of centrality statistics for a directed subgraph.
+"""
+function summarize_subgraph_centrality(g::DiGraph)::DataFrame
     DataFrame(
-        indegree_mean = mean(indegree(g)),
-        indegree_max  = maximum(indegree(g)),
-        outdegree_mean = mean(outdegree(g)),
-        outdegree_max  = maximum(outdegree(g)),
+        indegree_mean    = mean(indegree(g)),
+        indegree_max     = maximum(indegree(g)),
+        outdegree_mean   = mean(outdegree(g)),
+        outdegree_max    = maximum(outdegree(g)),
         betweenness_mean = mean(betweenness_centrality(g)),
         betweenness_max  = maximum(betweenness_centrality(g)),
-        closeness_mean = mean(closeness_centrality(g)),
-        closeness_max  = maximum(closeness_centrality(g)),
-        nodes = nv(g),
-        edges = ne(g)
+        closeness_mean   = mean(closeness_centrality(g)),
+        closeness_max    = maximum(closeness_centrality(g)),
+        nodes            = nv(g),
+        edges            = ne(g),
     )
 end
 
-glu_stats = centrality_summary(g_glc_dir)
-CSV.write("results/glucose_subgraph_centrality.csv", glu_stats)
+# ── Robustness Analysis ───────────────────────────────────────────────────────
 
-gln_stats = centrality_summary(g_gln_dir)
-CSV.write("results/glutamine_subgraph_centrality.csv", gln_stats)
+"""
+Analyze how removing target metabolites changes network connectivity.
+Reports connected component counts and returns metabolites that drop out
+of the giant component after the targets are removed.
+"""
+function analyze_robustness(
+    ug::Graph,
+    node_ids::Vector{String},
+    target_ids::Set{String},
+    reduced_graph::Graph,
+    reduced_nodes::Vector{Int}
+)::Vector{String}
+    cc_with    = connected_components(ug)
+    cc_without = connected_components(reduced_graph)
 
-# Bar chart comparison
-metrics = ["Avg Degree", "Avg Betweenness", "Avg Closeness"]
+    println("\nNetwork robustness (connected components):")
+    println("  With targets:    ", length(cc_with),
+            " components, largest = ", maximum(length.(cc_with)))
+    println("  Without targets: ", length(cc_without),
+            " components, largest = ", maximum(length.(cc_without)))
 
-# Computing glucose metrics
-glu_avg_degree = (glu_stats.indegree_mean[1] + glu_stats.outdegree_mean[1]) / 2
-glu_avg_betweenness = glu_stats.betweenness_mean[1]
-glu_avg_closeness = glu_stats.closeness_mean[1]
+    giant_sub_nodes  = cc_without[argmax(length.(cc_without))]
+    giant_orig_nodes = Set(reduced_nodes[giant_sub_nodes])
 
-glucose_vals = [
-    glu_avg_degree,
-    glu_avg_betweenness,
-    glu_avg_closeness
-]
-# Computing glutamine metrics
-gln_avg_degree = (gln_stats.indegree_mean[1] + gln_stats.outdegree_mean[1]) / 2
-gln_avg_betweenness = gln_stats.betweenness_mean[1]
-gln_avg_closeness = gln_stats.closeness_mean[1]
+    keep_indices = [v for v in 1:nv(ug) if !(node_ids[v] in target_ids)]
+    disconnected = [
+        node_ids[v]
+        for v in keep_indices
+        if v ∉ giant_orig_nodes && startswith(node_ids[v], "M_")
+    ]
 
-glutamine_vals = [
-    gln_avg_degree,
-    gln_avg_betweenness,
-    gln_avg_closeness
-]
+    println("  Metabolites disconnected from giant component: ", length(disconnected))
+    return disconnected
+end
 
-values_matrix = hcat(
-    glucose_vals,
-    glutamine_vals
+# ── Visualizations ────────────────────────────────────────────────────────────
+
+"""
+Save a log-scale degree distribution histogram with a mean-degree reference line.
+"""
+function plot_degree_distribution(df::DataFrame, output_path::String)
+    avg = mean(df.degree)
+    p = histogram(
+        df.degree;
+        bins       = 100,
+        yscale     = :log10,
+        label      = "Metabolites",
+        fillcolor  = :skyblue,
+        fillalpha  = 0.6,
+        linecolor  = :white,
+        linewidth  = 0.5,
+        title      = "Metabolic Network Degree Distribution",
+        xlabel     = "Degree (Number of Connections)",
+        ylabel     = "Count (Log Scale)",
+        grid       = :y,
+        framestyle = :box,
+        size       = (800, 500),
+    )
+    vline!([avg]; line=(:red, :dash, 2), label="Average Degree")
+    println("  Average degree: ", round(avg, digits=2))
+    savefig(p, output_path)
+    println("Saved: ", output_path)
+end
+
+"""
+Save a full-network visualization with target metabolites highlighted in orange.
+Returns the undirected version of the graph for downstream use.
+"""
+function plot_full_network(
+    g::DiGraph,
+    node_ids::Vector{String},
+    target_ids::Set{String},
+    output_path::String
+)::Graph
+    ug = Graph(g)
+    node_colors = [
+        id in target_ids ? colorant"orange" : colorant"lightgray"
+        for id in node_ids
+    ]
+    p = gplot(
+        ug;
+        nodefillc     = node_colors,
+        nodelabel     = nothing,
+        nodesize      = 3,
+        edgelinewidth = 0.5,
+        edgestrokec   = colorant"gray70",
+    )
+    draw(PNG(output_path, 1400px, 1400px), p)
+    println("Saved: ", output_path)
+    return ug
+end
+
+"""
+Remove target nodes from the network, save the resulting visualization, and
+return the reduced graph with its original-index node mapping.
+"""
+function plot_network_without_targets(
+    ug::Graph,
+    node_ids::Vector{String},
+    target_ids::Set{String},
+    output_path::String
 )
+    keep_indices = [v for v in 1:nv(ug) if !(node_ids[v] in target_ids)]
+    reduced_graph, reduced_nodes = induced_subgraph(ug, keep_indices)
 
-groupedbar(
-    metrics,
-    values_matrix,
-    label = ["Glucose" "Glutamine"],
-    bar_position = :dodge,
-    bar_width = 0.7,
-    color = [:orange :steelblue],
-    title = "Comparison of Network Metrics",
-    ylabel = "Value",
-    yscale = :log10,
-    size = (900, 500)
+    p = gplot(
+        reduced_graph;
+        nodefillc     = colorant"lightgray",
+        nodelabel     = nothing,
+        nodesize      = 3,
+        edgelinewidth = 0.5,
+        edgestrokec   = colorant"gray70",
+    )
+    draw(PNG(output_path, 1400px, 1400px), p)
+    println("Saved: ", output_path)
+    return reduced_graph, reduced_nodes
+end
+
+"""
+Save a directed subgraph visualization for a single nutrient, highlighting
+its seed metabolites in the given color.
+"""
+function plot_nutrient_subgraph(
+    subgraph::DiGraph,
+    subgraph_nodes::Vector{Int},
+    node_ids::Vector{String},
+    target_ids::Set{String},
+    highlight_color::Colorant,
+    output_path::String
 )
-savefig("network_metrics_comparison.png")
-println("Saved network_metrics_comparison.png")
-
-# General subgraph with glucose and glutamine
-# Center node indices
-center_nodes = Int[]
-for m in target_ids
-    if haskey(node_index, m)
-        push!(center_nodes, node_index[m])
-    end
+    colors = [
+        node_ids[v] in target_ids ? highlight_color : colorant"lightgray"
+        for v in subgraph_nodes
+    ]
+    p = gplot(
+        subgraph;
+        nodefillc       = colors,
+        nodelabel       = nothing,
+        nodesize        = 5,
+        edgelinewidth   = 1.0,
+        edgestrokec     = colorant"gray60",
+        arrowlengthfrac = 0.04,
+        layout          = spring_layout,
+    )
+    draw(PNG(output_path, 1200px, 1200px), p)
+    println("Saved: ", output_path)
 end
 
-for v in center_nodes
-    println("  ", node_ids[v])
-end
-
-# Collect nodes up to depth 2
-sub_nodes = Set(center_nodes)
-
-for v in center_nodes
-    # depth 1
-    neigh1 = union(inneighbors(g, v), outneighbors(g, v))
-    for n1 in neigh1
-        push!(sub_nodes, n1)
-
-        # depth 2
-        neigh2 = union(inneighbors(g, n1), outneighbors(g, n1))
-        for n2 in neigh2
-            push!(sub_nodes, n2)
-        end
-    end
-end
-
-sub_nodes = collect(sub_nodes)
-
-# Build subgraph
-sg, sg_nodes = induced_subgraph(g, sub_nodes)
-
-println("Subgraph nodes: ", nv(sg))
-println("Subgraph edges: ", ne(sg))
-
-# Verify glucose & glutamine presence
-println("Target metabolites in subgraph:")
-for v in sg_nodes
-    if node_ids[v] in target_ids
-        println("  ", node_ids[v])
-    end
-end
-
-# Node coloring
-node_colors = Vector{Colorant}(undef, length(sg_nodes))
-
-for (i, v) in enumerate(sg_nodes)
-    name = node_ids[v]
-    if name in glucose_ids
-        node_colors[i] = colorant"orange"
-    elseif name in glutamine_ids
-        node_colors[i] = colorant"green"
-    else
-        node_colors[i] = colorant"skyblue"
-    end
-end
-
-# Label glucose and glutamine only
-labels = [
-    node_ids[v] in target_ids ? node_ids[v] : ""
-    for v in sg_nodes
-]
-
-p = gplot(
-    sg,
-    nodefillc = node_colors,
-    nodelabel = labels,
-    nodesize = 4,
-    nodelabelsize = 6,
-    edgestrokec = colorant"gray70",
-    arrowlengthfrac = 0.02,
-    background_color = colorant"white"
+"""
+Save a combined directed subgraph with glucose (orange), glutamine (green),
+and shared neighbors (skyblue) color-coded separately. Only seed metabolites
+are labeled.
+"""
+function plot_combined_subgraph(
+    subgraph::DiGraph,
+    subgraph_nodes::Vector{Int},
+    node_ids::Vector{String},
+    glucose_ids::Set{String},
+    glutamine_ids::Set{String},
+    output_path::String
 )
+    all_targets = union(glucose_ids, glutamine_ids)
 
-draw(PNG("glucose_glutamine_directed_subgraph_depth2.png", 1200px, 1200px), p)
-println("Saved glucose_glutamine_directed_subgraph_depth2.png")
+    colors = map(subgraph_nodes) do v
+        name = node_ids[v]
+        name in glucose_ids   ? colorant"orange" :
+        name in glutamine_ids ? colorant"green"  : colorant"skyblue"
+    end
+
+    labels = [node_ids[v] in all_targets ? node_ids[v] : "" for v in subgraph_nodes]
+
+    p = gplot(
+        subgraph;
+        nodefillc        = colors,
+        nodelabel        = labels,
+        nodesize         = 4,
+        nodelabelsize    = 6,
+        edgestrokec      = colorant"gray70",
+        arrowlengthfrac  = 0.02,
+        background_color = colorant"white",
+    )
+    draw(PNG(output_path, 1200px, 1200px), p)
+    println("Saved: ", output_path)
+end
+
+"""
+Save a grouped bar chart comparing average degree, betweenness, and closeness
+between glucose and glutamine subgraphs on a log scale.
+"""
+function plot_metric_comparison(
+    glc_stats::DataFrame,
+    gln_stats::DataFrame,
+    output_path::String
+)
+    metrics = ["Avg Degree", "Avg Betweenness", "Avg Closeness"]
+    glucose_vals = [
+        (glc_stats.indegree_mean[1] + glc_stats.outdegree_mean[1]) / 2,
+        glc_stats.betweenness_mean[1],
+        glc_stats.closeness_mean[1],
+    ]
+    glutamine_vals = [
+        (gln_stats.indegree_mean[1] + gln_stats.outdegree_mean[1]) / 2,
+        gln_stats.betweenness_mean[1],
+        gln_stats.closeness_mean[1],
+    ]
+
+    groupedbar(
+        metrics,
+        hcat(glucose_vals, glutamine_vals);
+        label        = ["Glucose" "Glutamine"],
+        bar_position = :dodge,
+        bar_width    = 0.7,
+        color        = [:orange :steelblue],
+        title        = "Comparison of Network Metrics",
+        ylabel       = "Value",
+        yscale       = :log10,
+        size         = (900, 500),
+    )
+    savefig(output_path)
+    println("Saved: ", output_path)
+end
+
+# ── Public Interface ──────────────────────────────────────────────────────────
+
+"""
+    run(model) -> NetworkResults
+
+Execute the full network analysis pipeline on a pre-loaded CanonicalModel.
+Writes CSV tables to `results/` and PNG visualizations to `images/`.
+Returns a `NetworkResults` struct for use by downstream modules.
+"""
+function run(model::CanonicalModel.Model)::NetworkResults
+    g, node_ids, node_index = build_bipartite_graph(model)
+    met_ids = collect(keys(model.metabolites))
+
+    # ── Centrality ────────────────────────────────────────────────────────────
+    centrality_df = compute_centrality_metrics(g, met_ids, node_index)
+    report_target_centrality(centrality_df, TARGET_IDS)
+
+    glc_row = centrality_df[centrality_df.metabolite .== "M_glc__D_c", :]
+    gln_row = centrality_df[centrality_df.metabolite .== "M_gln__L_c", :]
+    if !isempty(glc_row) && !isempty(gln_row) && glc_row.betweenness[1] > 0
+        ratio = gln_row.betweenness[1] / glc_row.betweenness[1]
+        println("\nGlutamine is ", round(ratio, digits=5),
+                "× more central (betweenness) than glucose.")
+    end
+
+    CSV.write(joinpath(RESULTS_DIR, "top_20_metabolites_degree.csv"),
+              first(sort(centrality_df, :degree, rev=true), TOP_N))
+    CSV.write(joinpath(RESULTS_DIR, "top_20_metabolites_betweenness.csv"),
+              first(centrality_df, TOP_N))
+    CSV.write(joinpath(RESULTS_DIR, "glucose_glutamine_analysis.csv"),
+              centrality_df[in.(centrality_df.metabolite, Ref(TARGET_IDS)), :])
+    CSV.write(joinpath(RESULTS_DIR, "metabolite_centrality.csv"), centrality_df)
+
+    # ── Degree distribution ───────────────────────────────────────────────────
+    plot_degree_distribution(
+        centrality_df,
+        joinpath(IMAGES_DIR, "degree_distribution.png")
+    )
+
+    # ── Full-network visualizations ───────────────────────────────────────────
+    undirected_graph = plot_full_network(
+        g, node_ids, TARGET_IDS,
+        joinpath(IMAGES_DIR, "network_with_glucose_glutamine.png")
+    )
+
+    reduced_graph, reduced_nodes = plot_network_without_targets(
+        undirected_graph, node_ids, TARGET_IDS,
+        joinpath(IMAGES_DIR, "network_without_glucose_glutamine.png")
+    )
+
+    # ── Robustness ────────────────────────────────────────────────────────────
+    disconnected = analyze_robustness(
+        undirected_graph, node_ids, TARGET_IDS, reduced_graph, reduced_nodes
+    )
+    CSV.write(joinpath(RESULTS_DIR, "metabolites_disconnected_from_giant.csv"),
+              DataFrame(metabolite=disconnected))
+
+    # ── Glucose subgraph ──────────────────────────────────────────────────────
+    println("\nBuilding glucose subgraph (depth ", SUBGRAPH_DEPTH, ")…")
+    glc_subgraph, glc_nodes = extract_metabolite_subgraph(
+        g, node_ids, node_index, GLUCOSE_IDS, SUBGRAPH_DEPTH
+    )
+    println("  Nodes: ", nv(glc_subgraph), ", Edges: ", ne(glc_subgraph))
+
+    plot_nutrient_subgraph(
+        glc_subgraph, glc_nodes, node_ids, GLUCOSE_IDS,
+        colorant"red",
+        joinpath(IMAGES_DIR, "glucose_directed_subgraph_depth2.png")
+    )
+
+    glc_stats = summarize_subgraph_centrality(glc_subgraph)
+    CSV.write(joinpath(RESULTS_DIR, "glucose_subgraph_centrality.csv"), glc_stats)
+
+    # ── Glutamine subgraph ────────────────────────────────────────────────────
+    println("\nBuilding glutamine subgraph (depth ", SUBGRAPH_DEPTH, ")…")
+    gln_subgraph, gln_nodes = extract_metabolite_subgraph(
+        g, node_ids, node_index, GLUTAMINE_IDS, SUBGRAPH_DEPTH
+    )
+    println("  Nodes: ", nv(gln_subgraph), ", Edges: ", ne(gln_subgraph))
+
+    plot_nutrient_subgraph(
+        gln_subgraph, gln_nodes, node_ids, GLUTAMINE_IDS,
+        colorant"blue",
+        joinpath(IMAGES_DIR, "glutamine_directed_subgraph_depth2.png")
+    )
+
+    gln_stats = summarize_subgraph_centrality(gln_subgraph)
+    CSV.write(joinpath(RESULTS_DIR, "glutamine_subgraph_centrality.csv"), gln_stats)
+
+    # ── Metric comparison chart ───────────────────────────────────────────────
+    plot_metric_comparison(
+        glc_stats, gln_stats,
+        joinpath(IMAGES_DIR, "network_metrics_comparison.png")
+    )
+
+    # ── Combined subgraph ─────────────────────────────────────────────────────
+    println("\nBuilding combined glucose + glutamine subgraph (depth ", SUBGRAPH_DEPTH, ")…")
+    combined_subgraph, combined_nodes = extract_metabolite_subgraph(
+        g, node_ids, node_index, TARGET_IDS, SUBGRAPH_DEPTH
+    )
+    println("  Nodes: ", nv(combined_subgraph), ", Edges: ", ne(combined_subgraph))
+
+    plot_combined_subgraph(
+        combined_subgraph, combined_nodes, node_ids, GLUCOSE_IDS, GLUTAMINE_IDS,
+        joinpath(IMAGES_DIR, "glucose_glutamine_directed_subgraph_depth2.png")
+    )
+
+    println("\nNetwork analysis complete.")
+    return NetworkResults(centrality_df, disconnected, glc_stats, gln_stats)
+end
+
+end # module NetworkAnalysis

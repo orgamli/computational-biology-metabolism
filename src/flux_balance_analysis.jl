@@ -1,301 +1,249 @@
+module FluxBalanceAnalysis
+
+# Simulates biomass production in the Recon3D genome-scale metabolic model
+# under four nutrient conditions (NONE / GLC / GLN / GLC+GLN) using a
+# strict minimal medium with GLPK as the linear programming solver.
+#
+# Accepts a NetworkResults value from the network_analysis module and prints
+# key structural findings as context before reporting flux results.
+
 using COBREXA
 using SBMLFBCModels
-using SBMLToolkit
 using AbstractFBCModels
 using AbstractFBCModels.CanonicalModel
 using GLPK
-using JuMP
 using DataFrames
 using CSV
 
-# Load SBML
-sbml = load_model("data/Recon3D.xml")
-println("SBML type: ", typeof(sbml))
+export run, FBAResults
 
-# Convert to CanonicalModel (mutable)
-model = convert(CanonicalModel.Model, sbml)
-println("CanonicalModel type: ", typeof(model))
+# ── Configuration ─────────────────────────────────────────────────────────────
 
-println("Number of reactions: ", length(model.reactions))
-println("Number of metabolites: ", length(model.metabolites))
+const RESULTS_DIR    = "results"
+const FLUX_THRESHOLD = 1e-9
 
-# Print current bounds for glucose & glutamine
-if haskey(model.reactions, "R_EX_glc__D_e")
-    r = model.reactions["R_EX_glc__D_e"]
-    println("Glucose bounds: lb=", r.lower_bound, " ub=", r.upper_bound)
-end
-if haskey(model.reactions, "R_EX_gln__L_e")
-    r = model.reactions["R_EX_gln__L_e"]
-    println("Glutamine bounds: lb=", r.lower_bound, " ub=", r.upper_bound)
-end
+const GLC_EXCHANGE = "R_EX_glc__D_e"
+const GLN_EXCHANGE = "R_EX_gln__L_e"
+const BIOMASS_RXN  = "R_BIOMASS_reaction"
 
-# Modify bounds (uptake allowed)
-if haskey(model.reactions, "R_EX_glc__D_e")
-    model.reactions["R_EX_glc__D_e"].lower_bound = -10.0
-end
-if haskey(model.reactions, "R_EX_gln__L_e")
-    model.reactions["R_EX_gln__L_e"].lower_bound = -10.0
-end
-if haskey(model.reactions, "R_EX_o2_e")
-    model.reactions["R_EX_o2_e"].lower_bound = -1000.0
-end
+# Minimal aerobic base medium: always open, regardless of experimental condition.
+const BASE_MEDIUM = [
+    "R_EX_o2_e",
+    "R_EX_h2o_e",
+    "R_EX_na1_e",
+    "R_EX_k_e",
+    "R_EX_cl_e",
+    "R_EX_pi_e",
+]
 
-# RUN FBA 
-res = flux_balance_analysis(model, optimizer = GLPK.Optimizer)
-println("Objective value: ", res[:objective])
+# Each tuple: (condition label, glucose lower bound, glutamine lower bound).
+# A negative lower bound allows uptake; 0.0 blocks it.
+const CONDITIONS = [
+    ("NONE",    0.0,   0.0),
+    ("GLC",    -10.0,  0.0),
+    ("GLN",     0.0,  -10.0),
+    ("GLC+GLN", -10.0, -10.0),
+]
 
-# Exchange fluxes
-println("Glucose EX flux: ", res[:fluxes][:R_EX_glc__D_e])
-println("Glutamine EX flux: ", res[:fluxes][:R_EX_gln__L_e])
+# ── Result Type ───────────────────────────────────────────────────────────────
 
-# Glutamine only
-model.reactions["R_EX_glc__D_e"].lower_bound = 0.0
-model.reactions["R_EX_gln__L_e"].lower_bound = -10.0
-res_gln = flux_balance_analysis(model, optimizer = GLPK.Optimizer)
-println("GLN only objective: ", res_gln[:objective])
-
-# Glucose only
-model.reactions["R_EX_glc__D_e"].lower_bound = -10.0
-model.reactions["R_EX_gln__L_e"].lower_bound = 0.0
-res_glc = flux_balance_analysis(model, optimizer = GLPK.Optimizer)
-println("GLC only objective: ", res_glc[:objective])
-
-# Neither
-model.reactions["R_EX_glc__D_e"].lower_bound = 0.0
-model.reactions["R_EX_gln__L_e"].lower_bound = 0.0
-res_none = flux_balance_analysis(model, optimizer = GLPK.Optimizer)
-println("No GLC / No GLN objective: ", res_none[:objective])
-
-# Find active exchange fluxes (nonzero) in the "no GLC/no GLN" condition
-fluxes = res_none[:fluxes]
-
-active_ex = [(String(k), v) for (k, v) in pairs(fluxes)
-             if startswith(String(k), "R_EX_") && abs(v) > 1e-6]
-
-println("Active exchange reactions count: ", length(active_ex))
-println("First 30 active exchange fluxes:")
-for (rid, v) in active_ex[1:min(end, 30)]
-    println(rid, " => ", v)
+"""
+Holds the outputs of the FBA stage.
+`condition_results` is a vector of NamedTuples, one per experimental condition.
+"""
+struct FBAResults
+    condition_results :: Vector
 end
 
-# Make a clean copy
-m = deepcopy(model)
-# Close uptake for all exchange reactions (set lb = 0 if it was negative)
-for (rid, rxn) in m.reactions
-    if startswith(rid, "R_EX_") && rxn.lower_bound < 0
-        rxn.lower_bound = 0.0
+# ── Model Manipulation Helpers ────────────────────────────────────────────────
+
+"""
+Set a single reaction as the sole FBA objective (all others zeroed).
+Throws if the reaction ID is absent from the model.
+"""
+function set_objective!(model::CanonicalModel.Model, objective_rxn::String)
+    for (_, rxn) in model.reactions
+        rxn.objective_coefficient = 0.0
     end
+    haskey(model.reactions, objective_rxn) ||
+        error("Objective reaction not found: ", objective_rxn)
+    model.reactions[objective_rxn].objective_coefficient = 1.0
 end
 
-# (Optional) keep oxygen uptake open if you want aerobic growth
-if haskey(m.reactions, "R_EX_o2_e")
-    m.reactions["R_EX_o2_e"].lower_bound = -1000.0
-end
-
-# Now run FBA on the strictly-closed medium
-res_closed = flux_balance_analysis(m, optimizer = GLPK.Optimizer)
-
-println("Objective with ALL EX uptake closed: ", res_closed[:objective])
-
-# Check if any EX flux remains nonzero
-active_ex_closed = [(String(k), v) for (k, v) in pairs(res_closed[:fluxes])
-                    if startswith(String(k), "R_EX_") && abs(v) > 1e-6]
-println("Active EX fluxes after closing uptake: ", length(active_ex_closed))
-
-
-# STRICT MEDIUM EXPERIMENTS
-function run_strict(glc_lb, gln_lb; keep_o2=true)
-    m = deepcopy(model)
-
-    # 1) Close uptake for ALL exchange reactions: set lb = 0
-    for (rid, rxn) in m.reactions
-        if startswith(rid, "R_EX_")
+"""
+Close all exchange uptake fluxes by setting lb = 0 for any R_EX_ with lb < 0.
+"""
+function close_all_exchange_uptake!(model::CanonicalModel.Model)
+    for (rid, rxn) in model.reactions
+        if startswith(String(rid), "R_EX_") && rxn.lower_bound < 0
             rxn.lower_bound = 0.0
         end
     end
-
-    # keep O2 uptake open for aerobic growth
-    if keep_o2 && haskey(m.reactions, "R_EX_o2_e")
-        m.reactions["R_EX_o2_e"].lower_bound = -1000.0
-    end
-
-    # Apply the condition bounds
-    m.reactions["R_EX_glc__D_e"].lower_bound = glc_lb
-    m.reactions["R_EX_gln__L_e"].lower_bound = gln_lb
-
-    # Solve
-    res = flux_balance_analysis(m, optimizer = GLPK.Optimizer)
-
-    # Collect *uptake* exchanges actually used (negative flux)
-    uptake_ex = [(String(k), v) for (k, v) in pairs(res[:fluxes])
-                 if startswith(String(k), "R_EX_") && v < -1e-6]
-    sort!(uptake_ex, by = x -> x[2])  # most negative first
-
-    return res, uptake_ex
 end
 
-conds = [
-    ("NONE", 0.0, 0.0),
-    ("GLC only", -10.0, 0.0),
-    ("GLN only", 0.0, -10.0),
-    ("GLC+GLN", -10.0, -10.0)
-]
-
-for (name, glc, gln) in conds
-    res, uptake_ex = run_strict(glc, gln)
-    println("\n=== ", name, " ===")
-    println("Objective: ", res[:objective])
-    println("GLC EX flux: ", res[:fluxes][:R_EX_glc__D_e])
-    println("GLN EX flux: ", res[:fluxes][:R_EX_gln__L_e])
-    println("Uptake EX count: ", length(uptake_ex))
-    println("Top uptake EX (up to 10):")
-    for (rid, v) in uptake_ex[1:min(end, 10)]
-        println("  ", rid, " => ", v)
-    end
-end
-
-
-
-# NEW BIOMASS GOAL
-# Find all reactions that look like biomass reactions
-biomass_rxns = [
-    rid for (rid, rxn) in model.reactions
-    if occursin("BIOMASS", uppercase(rid))
-]
-
-println("Biomass-related reactions found: ", length(biomass_rxns))
-println(biomass_rxns)
-
-for (rid, rxn) in model.reactions
-    if rxn.objective_coefficient != 0.0
-        println(rid, " => ", rxn.objective_coefficient)
-    end
-end
-
-# Reset all objective coefficients
-for (_, rxn) in model.reactions
-    rxn.objective_coefficient = 0.0
-end
-
-GLC = "R_EX_glc__D_e"
-GLN = "R_EX_gln__L_e"
-
-function run_condition(glc_lb, gln_lb)
-    m = deepcopy(model)
-
-    # close uptake by default
-    m.reactions[GLC].lower_bound = glc_lb
-    m.reactions[GLN].lower_bound = gln_lb
-
-    res = flux_balance_analysis(m, optimizer = GLPK.Optimizer)
-
-    obj = res[:objective]
-    glc_flux = res[:fluxes][GLC]
-    gln_flux = res[:fluxes][GLN]
-
-    return obj, glc_flux, gln_flux
-end
-
-# New biomass objective
-# Set biomass objective to BIOMASS_reaction 
-function set_objective!(m, obj_rxn::String)
-    for (_, rxn) in m.reactions
-        rxn.objective_coefficient = 0.0
-    end
-    m.reactions[obj_rxn].objective_coefficient = 1.0
-end
-
-# Close uptake for all exchange reactions
-function close_all_ex_uptake!(m)
-    ex_ids = [
-    rid for (rid, _) in m.reactions
-    if startswith(String(rid), "R_EX_")
-]
-    for rid in ex_ids
-        # close uptake only: lb = max(lb, 0.0)
-        rxn = m.reactions[rid]
-        rxn.lower_bound = max(rxn.lower_bound, 0.0)
-    end
-    return ex_ids
-end
-
-# Open a minimal "base medium" 
-function open_base_medium!(m)
-    base_open = [
-        "R_EX_o2_e",
-        "R_EX_h2o_e",
-        "R_EX_na1_e",
-        "R_EX_k_e",
-        "R_EX_cl_e",
-        "R_EX_pi_e"
-    ]
-    for rid in base_open
-        if haskey(m.reactions, rid)
-            m.reactions[rid].lower_bound = -1000.0
-            m.reactions[rid].upper_bound = 1000.0
+"""
+Open the minimal aerobic base medium with generous bounds for essential ions and O₂.
+"""
+function open_base_medium!(model::CanonicalModel.Model)
+    for rid in BASE_MEDIUM
+        if haskey(model.reactions, rid)
+            model.reactions[rid].lower_bound = -1000.0
+            model.reactions[rid].upper_bound =  1000.0
         end
     end
 end
 
-# Run one strict condition
-GLC = "R_EX_glc__D_e"
-GLN = "R_EX_gln__L_e"
-BIOMASS = "R_BIOMASS_reaction"
+"""
+Set the exchange lower bound for one nutrient. Logs a warning if the reaction is absent.
+"""
+function set_exchange_bound!(model::CanonicalModel.Model, rxn_id::String, lb::Float64)
+    if haskey(model.reactions, rxn_id)
+        model.reactions[rxn_id].lower_bound = lb
+        model.reactions[rxn_id].upper_bound = 1000.0
+    else
+        @warn "Exchange reaction not found: $rxn_id"
+    end
+end
 
-function run_strict_condition(glc_lb, gln_lb)
-    m = deepcopy(model)
+# ── FBA Execution ─────────────────────────────────────────────────────────────
 
-    set_objective!(m, BIOMASS)
-    close_all_ex_uptake!(m)
+"""
+Run FBA on a deep copy of `base_model` under one strict nutrient condition.
+
+Sets up a minimal medium (BASE_MEDIUM only) and then opens glucose and/or
+glutamine according to `glc_lb` / `gln_lb`. Negative values allow uptake.
+
+Returns a NamedTuple with:
+  - `condition`:        condition label string
+  - `biomass`:          FBA objective value
+  - `glc_flux`:         glucose exchange flux
+  - `gln_flux`:         glutamine exchange flux
+  - `uptake_exchanges`: [(reaction_id, flux)] sorted most-negative first
+"""
+function run_strict_condition(
+    base_model::CanonicalModel.Model,
+    condition_label::String,
+    glc_lb::Float64,
+    gln_lb::Float64
+)
+    m = deepcopy(base_model)
+    set_objective!(m, BIOMASS_RXN)
+    close_all_exchange_uptake!(m)
     open_base_medium!(m)
+    set_exchange_bound!(m, GLC_EXCHANGE, glc_lb)
+    set_exchange_bound!(m, GLN_EXCHANGE, gln_lb)
 
-    # Open only the nutrients under study
-    if haskey(m.reactions, GLC)
-        m.reactions[GLC].lower_bound = glc_lb
-        m.reactions[GLC].upper_bound = 1000.0
-    end
-    if haskey(m.reactions, GLN)
-        m.reactions[GLN].lower_bound = gln_lb
-        m.reactions[GLN].upper_bound = 1000.0
-    end
+    result = flux_balance_analysis(m; optimizer=GLPK.Optimizer)
 
-    res = flux_balance_analysis(m, optimizer = GLPK.Optimizer)
+    glc_flux = get(result[:fluxes], Symbol(GLC_EXCHANGE), NaN)
+    gln_flux = get(result[:fluxes], Symbol(GLN_EXCHANGE), NaN)
 
-    obj = res[:objective]
-    glc_flux = haskey(res[:fluxes], GLC) ? res[:fluxes][GLC] : NaN
-    gln_flux = haskey(res[:fluxes], GLN) ? res[:fluxes][GLN] : NaN
+    uptake_exchanges = sort!(
+        [(String(rid), v)
+         for (rid, v) in pairs(result[:fluxes])
+         if startswith(String(rid), "R_EX_") && v < -FLUX_THRESHOLD],
+        by=x -> x[2]
+    )
 
-    # Count how many EX reactions still have uptake (negative flux)
-    uptake_ex = [
-        (rid, v) for (rid, v) in res[:fluxes]
-        if startswith(String(rid), "R_EX_") && v < -1e-9
-    ]
-
-    return obj, glc_flux, gln_flux, uptake_ex
+    return (
+        condition        = condition_label,
+        biomass          = result[:objective],
+        glc_flux         = glc_flux,
+        gln_flux         = gln_flux,
+        uptake_exchanges = uptake_exchanges,
+    )
 end
 
-# Run the 4 conditions
-conditions = [
-    ("NONE", 0.0, 0.0),
-    ("GLC only", -10.0, 0.0),
-    ("GLN only", 0.0, -10.0),
-    ("GLC + GLN", -10.0, -10.0)
-]
+# ── Output ────────────────────────────────────────────────────────────────────
 
-println("\n=== STRICT BIOMASS FBA RESULTS ===")
-for (name, glc_lb, gln_lb) in conditions
-    obj, glc_flux, gln_flux, uptake_ex = run_strict_condition(glc_lb, gln_lb)
+"""
+Print key structural metrics from the network analysis stage as context,
+linking the topological findings to the functional FBA conditions being tested.
+"""
+function print_network_context(nr)
+    println("\n  Structural context from network analysis:")
+    df = nr.centrality_df
 
-    println("\n--- ", name, " ---")
-    println("Objective (biomass): ", obj)
-    println("GLC EX flux: ", glc_flux)
-    println("GLN EX flux: ", gln_flux)
-    println("Uptake EX count: ", length(uptake_ex))
+    for (label, id) in [("Glucose   (M_glc__D_c)", "M_glc__D_c"),
+                         ("Glutamine (M_gln__L_c)", "M_gln__L_c")]
+        rows = df[df.metabolite .== id, :]
+        if !isempty(rows)
+            println("    ", label,
+                    " | degree = ",      rows.degree[1],
+                    " | betweenness = ", round(rows.betweenness[1], digits=6))
+        end
+    end
 
-    if !isempty(uptake_ex)
-        println("Top uptake EX (up to 10):")
-        for (rid, v) in uptake_ex[1:min(end, 10)]
-            println("  ", rid, " => ", v)
+    println("    Glucose subgraph:   ",
+            nr.glc_subgraph_stats.nodes[1], " nodes, ",
+            nr.glc_subgraph_stats.edges[1], " edges")
+    println("    Glutamine subgraph: ",
+            nr.gln_subgraph_stats.nodes[1], " nodes, ",
+            nr.gln_subgraph_stats.edges[1], " edges")
+    println("    Metabolites disconnected when both removed: ",
+            length(nr.disconnected_metabolites))
+end
+
+"""
+Print a formatted summary for one FBA condition result to stdout.
+"""
+function print_condition_result(r)
+    println("\n── ", r.condition, " ──")
+    println("  Biomass:                 ", r.biomass)
+    println("  GLC exchange flux:       ", r.glc_flux)
+    println("  GLN exchange flux:       ", r.gln_flux)
+    println("  Active uptake exchanges: ", length(r.uptake_exchanges))
+    if !isempty(r.uptake_exchanges)
+        println("  Top 10:")
+        for (rid, v) in r.uptake_exchanges[1:min(10, end)]
+            println("    ", rid, " => ", round(v, digits=6))
         end
     end
 end
+
+"""
+Write a summary table of all FBA condition results to a CSV file.
+Each row is one condition; `uptake_count` is the number of active uptake exchanges.
+"""
+function save_results(results::Vector, output_path::String)
+    df = DataFrame(
+        condition    = [r.condition  for r in results],
+        biomass      = [r.biomass    for r in results],
+        glc_flux     = [r.glc_flux   for r in results],
+        gln_flux     = [r.gln_flux   for r in results],
+        uptake_count = [length(r.uptake_exchanges) for r in results],
+    )
+    CSV.write(output_path, df)
+    println("Results saved to: ", output_path)
+end
+
+# ── Public Interface ──────────────────────────────────────────────────────────
+
+"""
+    run(model, network_results) -> FBAResults
+
+Execute the full FBA pipeline on a pre-loaded CanonicalModel.
+
+`network_results` is the `NetworkResults` value returned by `NetworkAnalysis.run`.
+Key structural findings are printed as context before the flux simulations begin.
+Writes a summary CSV to `results/growth_results.csv`.
+"""
+function run(model::CanonicalModel.Model, network_results)::FBAResults
+    print_network_context(network_results)
+
+    println("\n=== STRICT BIOMASS FBA — Four Nutrient Conditions ===")
+    results = [
+        run_strict_condition(model, label, glc_lb, gln_lb)
+        for (label, glc_lb, gln_lb) in CONDITIONS
+    ]
+
+    for r in results
+        print_condition_result(r)
+    end
+
+    save_results(results, joinpath(RESULTS_DIR, "growth_results.csv"))
+    println("\nFlux balance analysis complete.")
+    return FBAResults(results)
+end
+
+end # module FluxBalanceAnalysis
